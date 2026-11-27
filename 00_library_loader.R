@@ -1,7 +1,8 @@
 required_pkgs <- c(
   "cocor", "corrplot", "RColorBrewer", "countrycode", "cowplot",
   "ggpubr", "ggrepel", "mgcv", "naniar", "ppcor",
-  "rnaturalearth", "rnaturalearthdata", "tidyverse", "here", "scales", "sf", "patchwork"
+  "rnaturalearth", "rnaturalearthdata", "tidyverse", "here", "scales", "sf", "patchwork",
+  "nasapower", "maps", "lubridate"
 )
 
 install_if_missing <- function(pkgs, repos = getOption("repos")[["CRAN"]] %||% "https://cloud.r-project.org") {
