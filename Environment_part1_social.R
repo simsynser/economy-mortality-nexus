@@ -103,8 +103,50 @@ oxcgrt_df <- oxcgrt_raw %>%
   select(iso3c, date, stringency_index)
 
 # 5. UV-Daten und Stringency Index zusammenführen
-final_panel_data <- uv_panel_data %>%
+stringency_uv_data <- uv_panel_data %>%
   left_join(oxcgrt_df, by = c("iso3c", "date"))
 
-# 6. Ergebnis prüfen und als CSV speichern
-glimpse(final_panel_data)
+############################################
+#Calculate Social Distancing Excess/Deficit
+############################################
+
+# 1. Globale Standardabweichungen für den Zeitraum berechnen
+sd_stringency <- stringency_uv_data %>%
+  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
+  pull(stringency_index) %>%
+  sd(na.rm = TRUE)
+
+sd_uv <- stringency_uv_data %>%
+  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
+  pull(uv_index) %>%
+  sd(na.rm = TRUE)
+
+# 2. Facet-Plot über alle 79 Länder mit einheitlicher y-Achse
+stringency_uv_data %>%
+  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
+  group_by(iso3c) %>%
+  mutate(
+    norm_str = (stringency_index - mean(stringency_index, na.rm = TRUE)) / sd_stringency +
+      (uv_index - mean(uv_index, na.rm = TRUE)) / sd_uv
+  ) %>%
+  ungroup() %>%
+  ggplot(aes(x = date, y = norm_str)) +
+  geom_hline(yintercept = 0, color = "red", linewidth = 0.3, linetype = "dashed") +
+  geom_line(linewidth = 0.4) +
+  facet_wrap(~ iso3c, ncol = 8, scales = "fixed") + # scales = "fixed" erzwingt gleiche y-Achse
+  labs(
+    title = "UV-normalisierte Stringenz (Alle 79 Länder)",
+    x = NULL,
+    y = "z_str + z_uv"
+  ) +
+  theme_minimal(base_size = 8) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+
+
+
+
+
