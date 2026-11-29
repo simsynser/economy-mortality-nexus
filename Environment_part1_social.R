@@ -110,43 +110,119 @@ stringency_uv_data <- uv_panel_data %>%
 #Calculate Social Distancing Excess/Deficit
 ############################################
 
-# 1. Globale Standardabweichungen für den Zeitraum berechnen
-sd_stringency <- stringency_uv_data %>%
-  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
-  pull(stringency_index) %>%
-  sd(na.rm = TRUE)
+# 1. Zeitraum filtern und globale Standardabweichungen berechnen
+df_period <- stringency_uv_data %>%
+  filter(date > as.Date("2020-04-01"), date < as.Date("2023-05-05")) %>%
+  arrange(iso3c, date)
 
-sd_uv <- stringency_uv_data %>%
-  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
-  pull(uv_index) %>%
-  sd(na.rm = TRUE)
+sd_str <- sd(df_period$stringency_index, na.rm = TRUE)
+sd_uv  <- sd(df_period$uv_index, na.rm = TRUE)
 
-# 2. Facet-Plot über alle 79 Länder mit einheitlicher y-Achse
-stringency_uv_data %>%
-  filter(date > as.Date("2020-04-01"), date < as.Date("2021-04-01")) %>%
+# 2. Länder mit komplett fehlenden Daten (z.B. ARM) erkennen und ausschließen
+valid_countries <- df_period %>%
+  group_by(iso3c) %>%
+  summarise(
+    n_valid_str = sum(!is.na(stringency_index)),
+    n_valid_uv  = sum(!is.na(uv_index))
+  ) %>%
+  filter(n_valid_str > 10 & n_valid_uv > 10)
+
+excluded <- setdiff(unique(df_period$iso3c), valid_countries$iso3c)
+if (length(excluded) > 0) {
+  message("Folgende Länder wurden wegen fehlender Daten ausgeschlossen: ", paste(excluded, collapse = ", "))
+}
+
+# 3. Risiko-Index berechnen, einzelne Lücken interpolieren, ins Positive verschieben & auf Integral = 1 normalisieren
+tank_input <- df_period %>%
+  filter(iso3c %in% valid_countries$iso3c) %>%
   group_by(iso3c) %>%
   mutate(
-    norm_str = (stringency_index - mean(stringency_index, na.rm = TRUE)) / sd_stringency +
-      (uv_index - mean(uv_index, na.rm = TRUE)) / sd_uv
+    t_idx = row_number(),
+    
+    # Risiko-Index: positiv = Deficit (Ventil weiter offen), negativ = Excess (gedrosselt)
+    risk_raw = -((stringency_index - mean(stringency_index, na.rm = TRUE)) / sd_str +
+                   (uv_index - mean(uv_index, na.rm = TRUE)) / sd_uv),
+    
+    # Einzelne fehlende Tage linear interpolieren
+    risk_clean = approx(t_idx, risk_raw, xout = t_idx, rule = 2)$y
   ) %>%
   ungroup() %>%
-  ggplot(aes(x = date, y = norm_str)) +
-  geom_hline(yintercept = 0, color = "red", linewidth = 0.3, linetype = "dashed") +
-  geom_line(linewidth = 0.4) +
-  facet_wrap(~ iso3c, ncol = 8, scales = "fixed") + # scales = "fixed" erzwingt gleiche y-Achse
-  labs(
-    title = "UV-normalisierte Stringenz (Alle 79 Länder)",
-    x = NULL,
-    y = "z_str + z_uv"
-  ) +
-  theme_minimal(base_size = 8) +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid.minor = element_blank()
-  )
+  mutate(
+    # Linear ins Positive verschieben (alle Werte >= 0)
+    valve_pos = risk_clean - min(risk_clean, na.rm = TRUE)
+  ) %>%
+  group_by(iso3c) %>%
+  mutate(
+    # Auf Integral (Summe über alle Tage) = 1 normalisieren
+    r_t = valve_pos / sum(valve_pos)
+  ) %>%
+  ungroup()
 
+# 4. Differenzengleichung für Tank 1 und Tank 2
+simulate_tanks_discrete <- function(r_t, c_out) {
+  n <- length(r_t)
+  tank1 <- numeric(n)
+  tank2 <- numeric(n)
+  
+  S <- 1.0 # Tank 1 initialisiert mit 1
+  H <- 0.0 # Tank 2 anfangs leer
+  
+  for (t in seq_len(n)) {
+    # Auslass 1: r_t * aktueller Inhalt von Tank 1
+    out1 <- r_t[t] * S
+    S <- S - out1
+    
+    # Zufluss in Tank 2 minus konstanter Abfluss Auslass 2 (wenn Tank 2 leer -> Abfluss = 0)
+    H_after_inflow <- H + out1
+    out2 <- if (H_after_inflow > 0) min(H_after_inflow, c_out) else 0
+    H <- H_after_inflow - out2
+    
+    tank1[t] <- S
+    tank2[t] <- H
+  }
+  
+  tibble(tank1 = tank1, tank2_level = tank2)
+}
 
+# Konstanter Abfluss Auslass 2: mittlerer Index (1/N) * halbes Integral (0.5)
+n_days <- n_distinct(tank_input$date)
+c_out_const <- (1 / n_days) * 0.5
 
+# 5. Simulation für alle gültigen Länder durchführen
+sim_results <- tank_input %>%
+  group_by(iso3c) %>%
+  group_modify(~ bind_cols(.x, simulate_tanks_discrete(.x$r_t, c_out = c_out_const))) %>%
+  ungroup()
 
+# 6. Kapazität C2 kalibrieren (Maximum des effizientesten Landes * 0.99)
+C2_calibrated <- sim_results %>%
+  group_by(iso3c) %>%
+  summarise(peak_tank2 = max(tank2_level[is.finite(tank2_level)])) %>%
+  summarise(min_peak = min(peak_tank2)) %>%
+  pull(min_peak) * 0.99
 
+message("Kalibrierte Kapazität C2: ", round(C2_calibrated, 4))
 
+# 7. Überlauf (Ineffizienz) berechnen & Ranking ausgeben
+tank_ranking <- sim_results %>%
+  group_by(iso3c) %>%
+  summarise(
+    peak_tank2      = max(tank2_level),
+    overflow_ineff  = sum(pmax(0, tank2_level - C2_calibrated)),
+    remaining_tank1 = last(tank1)
+  ) %>%
+  arrange(desc(overflow_ineff))
+
+tank_ranking %>%
+  dplyr::arrange(-overflow_ineff) %>%
+  print(., n = 80)
+
+print(tank_ranking, n = 80)
+
+dplyr::left_join(
+  df_complete_all,
+  tank_ranking,
+  by = c("iso3c" = "iso3c")
+) %>%
+  {lm(.$excess_mort ~ .$overflow_ineff)} %>%   
+  summary()
