@@ -124,4 +124,15 @@ wrap_plots(p_model4_estimate, p_observed, p_residual, ncol = 1) &
       plot.title = element_text(size = 13, face = "bold", hjust = 0.5),
       plot.margin = margin(5, 5, 5, 5, "pt")
     )
-  
+
+#write results of OLS to output folder
+readr::write_csv(estimate_residuals_model4, "outputs/estimate_residuals_model4.csv")
+
+#Alternative Spearman Correlation
+cor_spearman_model4 <- cor.test(
+  estimate_residuals_model4$estimate,
+  estimate_residuals_model4$observed,
+  method = "spearman",
+  exact = FALSE
+)
+print(cor_spearman_model4)
