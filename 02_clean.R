@@ -34,7 +34,7 @@ stopifnot(
   exists("gdp_data_clean"), exists("essential_health_data_clean")
 )
 
-TARGET_DATE <- as.Date("2023-05-05")
+TARGET_DATE <- as.Date("2023-05-05") 
 
 # ---- GAM-Only Estimation Function -------------------------------------------
 # Estimates excess mortality using GAM only - returns NA for non-GAM cases
