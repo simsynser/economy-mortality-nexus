@@ -125,7 +125,6 @@ wrap_plots(p_model4_estimate, p_observed, p_residual, ncol = 1) &
       plot.margin = margin(5, 5, 5, 5, "pt")
     )
 
-
 # ==============================================================================
 # Mobilitätskennzahlen pro Land und Erweiterung des Vulnerabilitätsmodells
 #
@@ -134,27 +133,33 @@ wrap_plots(p_model4_estimate, p_observed, p_residual, ncol = 1) &
 # 2. UV-Index: NASA POWER (All-Sky-UV an der Hauptstadt) laden bzw. aus der RDS-Datei lesen,
 #    über 31 Tage glätten (Saison statt Wetter) und pro Land um den eigenen Mittelwert zentrieren.
 # 3. Stringency: OxCGRT-Stringency-Index (national) einlesen.
-# 4. Saisonbereinigung über den gesamten Zeitraum:
+# 4. Saisonbereinigung ab start_datum (Standard 01.04.2020):
 #    mobil_7d = Länderniveau + b * Stringency + c * uv_c (gemeinsam über alle Länder),
 #    danach den üblichen Jahresgang abziehen: mobil_norm = mobil_7d - c * uv_c.
+#    Die Glättungen aus Schritt 1 und 2 nutzen die Tage davor nur als Nachbarwerte.
 # 5. Zerlegung pro Land: mobil_norm = linearer Trend + s * uv_c + Rest.
-#    saison_anpassung = s     (> 0: im Winter stärker reduziert als im Sommer)
-#    stop_and_go      = sd(Rest) (Variabilität der Mobilität ohne Trend und Saison)
+#    Der Rest wird mit einem zentrierten 31-Tage-Mittel geglättet (rest_31).
+#    saison_anpassung = s            (> 0: im Winter stärker reduziert als im Sommer)
+#    stop_and_go_mad  = mad(rest_31) (robuste Variabilität des geglätteten Rests)
 # 6. Die beiden Kennzahlen als neue Spalten an df_complete_all anhängen
 #    (Länder ohne Mobilitätsdaten erhalten NA).
 # 7. Vulnerabilitätsmodell erweitern: standardisierte Übersterblichkeit ~ Alter 65+,
-#    Impfquote, deren Interaktion, stop_and_go und saison_anpassung (alle standardisiert).
+#    Impfquote, deren Interaktion, stop_and_go_mad und saison_anpassung (alle standardisiert).
 #    Das Modell rechnet nur mit den Ländern, für die Mobilitätsdaten vorliegen.
+# 8. Geglätteten Rest (rest_31) über die Zeit für ausgewählte Länder der Gruppen A und B plotten.
 # ==============================================================================
 
 
 berechne_mobilitaetskennzahlen <- function(
     iso3_list,
-    mob_datei   = file.path("data_raw", "mobility", "Global_Mobility_Report (2).csv"),
-    mob_spalte  = "retail_and_recreation_percent_change_from_baseline",
+    mob_datei    = file.path("data_raw", "mobility", "Global_Mobility_Report (2).csv"),
+    mob_spalte   = "retail_and_recreation_percent_change_from_baseline",
     oxcgrt_datei = file.path("data_raw", "stringency", "OxCGRT_compact_national_v1.csv"),
-    uv_datei    = file.path("data_raw", "uv", "uv_panel_data.rds")
+    uv_datei     = file.path("data_raw", "uv", "uv_panel_data.rds"),
+    start_datum  = as.Date("2020-04-01"),
+    rueckgabe    = c("kennzahlen", "rest")
 ) {
+  rueckgabe <- match.arg(rueckgabe)
   
   # 1. Mobilität (7-Tage-Mittel) ---------------------------------------------
   mob <- read_csv(
@@ -166,9 +171,9 @@ berechne_mobilitaetskennzahlen <- function(
   ) %>%
     filter(is.na(sub_region_1), is.na(sub_region_2), is.na(metro_area)) %>%
     mutate(
-      iso3c  = countrycode(country_region_code, origin = "iso2c", destination = "iso3c", warn = FALSE),
-      date   = as.Date(date),
-      mobil  = as.numeric(.data[[mob_spalte]])
+      iso3c = countrycode(country_region_code, origin = "iso2c", destination = "iso3c", warn = FALSE),
+      date  = as.Date(date),
+      mobil = as.numeric(.data[[mob_spalte]])
     ) %>%
     filter(iso3c %in% iso3_list) %>%
     select(iso3c, date, mobil) %>%
@@ -221,10 +226,11 @@ berechne_mobilitaetskennzahlen <- function(
     transmute(iso3c = CountryCode, date = ymd(as.character(Date)),
               stringency_index = StringencyIndex_Average)
   
-  # 4. Saisonbereinigung über den gesamten Zeitraum -----------------------------
+  # 4. Saisonbereinigung ab start_datum -------------------------------------------
   dat <- mob %>%
     inner_join(uv, by = c("iso3c", "date")) %>%
-    left_join(stringency, by = c("iso3c", "date"))
+    left_join(stringency, by = c("iso3c", "date")) %>%
+    filter(date >= start_datum)
   
   fit_saison <- lm(mobil_7d ~ stringency_index + uv_c + factor(iso3c), data = dat)
   c_uv <- coef(fit_saison)[["uv_c"]]
@@ -235,43 +241,126 @@ berechne_mobilitaetskennzahlen <- function(
     filter(!is.na(mobil_norm), !is.na(uv_c))
   
   # 5. Zerlegung pro Land: mobil_norm = Trend + s * uv_c + Rest -----------------
-  dat %>%
+  zerlegung <- dat %>%
     arrange(iso3c, date) %>%
     group_by(iso3c) %>%
     mutate(t = as.numeric(date - min(date)) / 365) %>%
     group_modify(~ {
       f <- lm(mobil_norm ~ t + uv_c, data = .x)
-      tibble(saison_anpassung = coef(f)[["uv_c"]],   # > 0: im Winter stärker reduziert
-             stop_and_go      = sd(resid(f)))        # Variabilität ohne Trend und Saison
+      tibble(date = .x$date, rest = resid(f), saison_anpassung = coef(f)[["uv_c"]])
     }) %>%
     ungroup()
+  
+  # Rest mit zentriertem 31-Tage-Mittel glätten (je 15 Tage davor und danach)
+  zerlegung <- zerlegung %>%
+    group_by(iso3c) %>%
+    mutate(rest_31 = as.numeric(stats::filter(rest, rep(1 / 31, 31), sides = 2))) %>%
+    ungroup()
+  
+  if (rueckgabe == "rest") return(select(zerlegung, iso3c, date, rest, rest_31))
+  
+  zerlegung %>%
+    group_by(iso3c) %>%
+    summarise(saison_anpassung = first(saison_anpassung),       # > 0: im Winter stärker reduziert
+              stop_and_go_mad  = mad(rest_31, na.rm = TRUE),     # robuste Variabilität des geglätteten Rests
+              .groups = "drop")
 }
 
 # ------------------------------------------------------------------------------
-# Kennzahlen berechnen und an df_complete_all anhängen
+# 6. Kennzahlen berechnen und an df_complete_all anhängen
 # ------------------------------------------------------------------------------
 mobilitaet <- berechne_mobilitaetskennzahlen(iso3_list = unique(df_complete_all$iso3c))
 
 df_complete_all <- df_complete_all %>%
-  select(-any_of(c("saison_anpassung", "stop_and_go"))) %>%   # falls schon vorhanden
+  select(-any_of(c("saison_anpassung", "stop_and_go", "stop_and_go_mad"))) %>%   # falls schon vorhanden
   left_join(mobilitaet, by = "iso3c")
 
-cat("Länder mit Mobilitätskennzahlen:", sum(!is.na(df_complete_all$stop_and_go)),
+cat("Länder mit Mobilitätskennzahlen:", sum(!is.na(df_complete_all$stop_and_go_mad)),
     "von", nrow(df_complete_all), "\n")
 
+# ------------------------------------------------------------------------------
+# 7. Erweitertes Vulnerabilitätsmodell
+# ------------------------------------------------------------------------------
 model_5 <- df_complete_all %>%
-  {lm(scale(excess_mort) ~ scale(age_65plus) + scale(vacc) + (scale(age_65plus)*scale(vacc)) + scale(stop_and_go) + scale(saison_anpassung), .)}
+  {lm(scale(excess_mort) ~ scale(age_65plus) + scale(vacc) + (scale(age_65plus)*scale(vacc)) +
+        scale(stop_and_go_mad), .)}
 summary(model_5)
 
+# ------------------------------------------------------------------------------
+# 8. Rest über die Zeit für ausgewählte Länder (31-Tage-Mittel) 
+#als visuelle prüfung der größeren variabilität bei ländern mit geringerer übersterblichkeit bzw. der geringeren Variabilität
+# bei ländern mit höherer übersterblichkeit als durch Modell 4 erwartet
+# ------------------------------------------------------------------------------
+laender_A <- c("RUS", "ARG", "BRA", "CHL", "MEX")
+laender_B <- c("NOR", "ROU", "CHE", "MNG", "AUS")
 
-#hier weiter: https://claude.ai/chat/ee9427b2-c5c3-47ac-8c06-69109c7dc849?artifact=052346fa-ef79-41c1-a176-a0f168a998b4
+rest_auswahl <- berechne_mobilitaetskennzahlen(
+  iso3_list = unique(df_complete_all$iso3c),
+  rueckgabe = "rest"
+) %>%
+  filter(iso3c %in% c(laender_A, laender_B)) %>%
+  mutate(
+    kategorie = if_else(iso3c %in% laender_A, "A", "B"),
+    land      = factor(countrycode(iso3c, "iso3c", "country.name.de"),
+                       levels = countrycode(c(laender_A, laender_B), "iso3c", "country.name.de"))
+  )
+
+ggplot(rest_auswahl, aes(x = date, y = rest_31, color = kategorie)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_line(linewidth = 0.4) +
+  facet_wrap(~ land, ncol = 5) +
+  labs(title = "Rest der Mobilität nach Trend und Saison (31-Tage-Mittel)",
+       x = "Datum", y = "Rest (Prozentpunkte)", color = "Kategorie") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom")
+
+###################################################################################
+#test auf signifikanten zugewinn durch berücksichtigung des gegensteuerns im modell
+###################################################################################
+
+m6_67 <- lm(scale(excess_mort) ~ scale(age_65plus) * scale(vacc) +
+              scale(stop_and_go_mad), data = dat67)
+summary(m6_67)
+
+tibble(
+  modell        = c("Modell 4", "+ Gegensteuern", "+ Gegensteuern + saisonale Anpassung"),
+  r2_adjustiert = c(summary(m4_67)$adj.r.squared, summary(m6_67)$adj.r.squared,
+                    summary(m5_67)$adj.r.squared),
+  aic           = c(AIC(m4_67), AIC(m6_67), AIC(m5_67))
+)
+
+anova(m4_67, m6_67)
 
 
 
+# ==============================================================================
+# Fazit
+#
+# Zusammenfassend steht von allen geprüften Kennzahlen des Gegensteuerns nur
+# dessen Stärke in einem robusten Zusammenhang mit der Übersterblichkeit: Länder,
+# deren Mobilität stärker über Trend und Saison hinaus schwankte, hatten bei
+# gleicher Altersstruktur und Impfquote eine geringere Übersterblichkeit. Dieser
+# Zusammenhang blieb über verschiedene Startzeitpunkte, Streuungsmaße, Glättungen,
+# alle sechs Mobilitätskategorien und den Ausschluss einzelner Länder bestehen.
+# Er ist zudem vergleichsweise belastbar, weil eine umgekehrte Kausalität, bei der
+# schwere Wellen ein stärkeres Gegensteuern auslösen, einen positiven und keinen
+# negativen Zusammenhang erzeugen würde.
+#
+# Für die zeitliche Struktur des Gegensteuerns, also seine saisonale Ausrichtung,
+# die Rücknahme von Reduktionen und deren Beständigkeit, fanden sich dagegen keine
+# Zusammenhänge in der von Neuwirth et al. (2020) und Neuwirth & Gruber (2022)
+# erwarteten Richtung. Diese Kennzahlen werden in Beobachtungsdaten auf
+# Länderebene vermutlich überwiegend von der Reaktion auf das Infektionsgeschehen
+# geprägt: Schwere und lange Wellen führen zu ausgeprägtem, saisonal gebündeltem
+# und anhaltendem Gegensteuern und gehen zugleich mit hoher Übersterblichkeit
+# einher. Wirkung und Reaktion lassen sich mit diesem Design deshalb nicht trennen.
+#
+# Die in den Modellstudien beschriebenen Mechanismen werden durch die vorliegenden
+# Ergebnisse folglich weder bestätigt noch widerlegt. Ihre Prüfung erfordert
+# Ansätze, die die zeitliche Abfolge von Infektionen, Kontaktverhalten und
+# Sterblichkeit innerhalb der Länder abbilden, etwa kalibrierte Simulationsmodelle
+# oder Analysen mit Daten zur tatsächlichen Infektionsdynamik (z.B. Zeitreihe der Virulenz im Abwasser).
 
+#gesamtes Protokoll Claude: https://claude.ai/chat/ee9427b2-c5c3-47ac-8c06-69109c7dc849?artifact=052346fa-ef79-41c1-a176-a0f168a998b4
 
-
-
-
-
-
+# ==============================================================================
